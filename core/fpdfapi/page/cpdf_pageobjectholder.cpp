@@ -17,6 +17,7 @@
 #include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fxcrt/check.h"
 #include "core/fxcrt/check_op.h"
+#include "core/fxcrt/containers/contains.h"
 #include "core/fxcrt/containers/unique_ptr_adapters.h"
 #include "core/fxcrt/fx_extension.h"
 #include "core/fxcrt/stl_util.h"
@@ -197,16 +198,11 @@ bool CPDF_PageObjectHolder::InsertPageObjectAtIndex(
     return false;
   }
 
-  // Adopt the neighbor's content stream so GenerateContent() rewrites it with
-  // `page_obj` at the requested position. Otherwise a streamless object is
-  // appended to /Contents in a new stream and `index` is lost on save.
-  if (index < page_object_list_.size() &&
-      page_obj->GetContentStream() == CPDF_PageObject::kNoContentStream) {
-    int32_t stream = page_object_list_[index]->GetContentStream();
-    if (stream != CPDF_PageObject::kNoContentStream) {
-      page_obj->SetContentStream(stream);
-      dirty_streams_.insert(stream);
-    }
+  const int32_t stream =
+      GetContentStreamForInsertion(index, page_obj->GetContentStream());
+  page_obj->SetContentStream(stream);
+  if (stream != CPDF_PageObject::kNoContentStream) {
+    dirty_streams_.insert(stream);
   }
 
   // Unsafe, but the compiler will not complain, because
@@ -214,6 +210,42 @@ bool CPDF_PageObjectHolder::InsertPageObjectAtIndex(
   page_object_list_.insert(UNSAFE_TODO(page_object_list_.begin() + index),
                            std::move(page_obj));
   return true;
+}
+
+int32_t CPDF_PageObjectHolder::GetContentStreamForInsertion(
+    size_t index,
+    int32_t stream) const {
+  // GenerateContent() writes an object into the content stream it is in. So for
+  // the order of the objects to survive a save, their stream indexes must never
+  // decrease from one object to the next. Objects without a stream are written
+  // to a new one after all the others, so they have to come last.
+  const bool has_stream = stream != CPDF_PageObject::kNoContentStream;
+  const int32_t previous =
+      index > 0 ? page_object_list_[index - 1]->GetContentStream()
+                : CPDF_PageObject::kNoContentStream;
+  const int32_t next = index < page_object_list_.size()
+                           ? page_object_list_[index]->GetContentStream()
+                           : CPDF_PageObject::kNoContentStream;
+  if (next != CPDF_PageObject::kNoContentStream) {
+    // An object that was removed earlier still has the index of the stream it
+    // was in. Go back there if that is in order. Otherwise, adopt the stream of
+    // the neighbor.
+    return has_stream && previous <= stream && stream <= next ? stream : next;
+  }
+
+  if (index > 0 && previous == CPDF_PageObject::kNoContentStream) {
+    return CPDF_PageObject::kNoContentStream;
+  }
+
+  // There is no stream to adopt. The stream the object was in may have been
+  // deleted since, along with other streams, so its index may be out of range.
+  // It is not if another object is in that stream, or if the stream is about to
+  // be regenerated.
+  const bool stream_exists =
+      has_stream &&
+      (stream == previous ||
+       (stream > previous && pdfium::Contains(dirty_streams_, stream)));
+  return stream_exists ? stream : CPDF_PageObject::kNoContentStream;
 }
 
 std::unique_ptr<CPDF_PageObject> CPDF_PageObjectHolder::RemovePageObject(

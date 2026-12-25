@@ -407,9 +407,9 @@ FPDFPage_InsertObject(FPDF_PAGE page, FPDF_PAGEOBJECT page_object) {
   }
 
   pPageObj->SetDirty(true);
-  pPage->AppendPageObject(std::move(pPageObjHolder));
   CalcBoundingBox(pPageObj);
-  return true;
+  return pPage->InsertPageObjectAtIndex(pPage->GetPageObjectCount(),
+                                        std::move(pPageObjHolder));
 }
 
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV

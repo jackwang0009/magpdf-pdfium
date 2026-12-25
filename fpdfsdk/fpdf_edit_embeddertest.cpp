@@ -52,6 +52,7 @@
 
 using pdfium::kBlankPage200x200Png;
 using pdfium::kHelloWorldPng;
+using testing::ElementsAre;
 using testing::HasSubstr;
 using testing::Not;
 using testing::UnorderedElementsAreArray;
@@ -138,6 +139,43 @@ RetainPtr<const CPDF_Array> GetWidthsArrayForCidFont(const CPDF_Font* font) {
   }
 
   return cidfont_dict->GetArrayFor("W");
+}
+
+// Adds a 10x10 rectangle whose lower left corner is at (`x`, 10) on top of
+// everything else, in a content stream of its own.
+void AddRectInItsOwnStream(FPDF_PAGE page, float x) {
+  FPDF_PAGEOBJECT rect = FPDFPageObj_CreateNewRect(x, 10, 10, 10);
+  ASSERT_TRUE(rect);
+  ASSERT_TRUE(FPDFPath_SetDrawMode(rect, FPDF_FILLMODE_ALTERNATE, 0));
+  ASSERT_TRUE(
+      FPDFPage_InsertObjectAtIndex(page, rect, FPDFPage_CountObjects(page)));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page));
+}
+
+// The left edges of the objects on `page`, from bottom to top.
+std::vector<int> GetLeftEdges(FPDF_PAGE page) {
+  std::vector<int> edges;
+  for (int i = 0; i < FPDFPage_CountObjects(page); ++i) {
+    float left;
+    float bottom;
+    float right;
+    float top;
+    if (!FPDFPageObj_GetBounds(FPDFPage_GetObject(page, i), &left, &bottom,
+                               &right, &top)) {
+      return {};
+    }
+    edges.push_back(FXSYS_roundf(left));
+  }
+  return edges;
+}
+
+// The content stream indexes of the objects on `page`, from bottom to top.
+std::vector<int> GetContentStreams(FPDF_PAGE page) {
+  std::vector<int> streams;
+  for (const auto& obj : *CPDFPageFromFPDFPage(page)) {
+    streams.push_back(obj->GetContentStream());
+  }
+  return streams;
 }
 
 }  // namespace
@@ -2426,6 +2464,138 @@ TEST_F(FPDFEditEmbedderTest, InsertObjectAtIndexAcrossContentStreams) {
   EXPECT_EQ(FPDF_PAGEOBJ_TEXT,
             FPDFPageObj_GetType(FPDFPage_GetObject(saved_page.get(), 4)));
   EXPECT_EQ(1, saved_cpdf_page->GetPageObjectByIndex(4)->GetContentStream());
+}
+
+TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectsBackKeepsOrder) {
+  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
+  ASSERT_TRUE(page);
+  for (int x : {10, 30, 50, 70}) {
+    AddRectInItsOwnStream(page.get(), x);
+  }
+  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1, 2, 3));
+
+  // Removing the first two objects removes their streams, and the other two
+  // streams move to index 0 and 1.
+  ScopedFPDFPageObject first(FPDFPage_GetObject(page.get(), 0));
+  ScopedFPDFPageObject second(FPDFPage_GetObject(page.get(), 1));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), first.get()));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), second.get()));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1));
+
+  // `second` still remembers index 1, which is now the stream of the topmost
+  // object.
+  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), first.release(), 0));
+  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), second.release(), 1));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  EXPECT_THAT(GetLeftEdges(page.get()), ElementsAre(10, 30, 50, 70));
+  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 0, 0, 1));
+
+  ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+  EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 50, 70));
+}
+
+TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectsBackThenEdit) {
+  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
+  ASSERT_TRUE(page);
+  for (int x : {10, 30, 50}) {
+    AddRectInItsOwnStream(page.get(), x);
+  }
+
+  ScopedFPDFPageObject bottom(FPDFPage_GetObject(page.get(), 0));
+  ScopedFPDFPageObject top(FPDFPage_GetObject(page.get(), 2));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), bottom.get()));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), top.get()));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+
+  // There is no stream with the index `top` remembers any more.
+  FPDF_PAGEOBJECT top_object = top.get();
+  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), bottom.release(), 0));
+  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), top.release(), 2));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 0, 1));
+
+  // An edit has to rewrite the stream the object is in, not add another one.
+  FPDFPageObj_Transform(top_object, 1, 0, 0, 1, 20, 0);
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+
+  ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+  EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 70));
+}
+
+TEST_F(FPDFEditEmbedderTest, MoveObjectsAcrossContentStreams) {
+  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
+  ASSERT_TRUE(page);
+  for (int x : {10, 30, 50}) {
+    AddRectInItsOwnStream(page.get(), x);
+  }
+
+  // The bottommost object to the top.
+  ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), 0));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
+  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), object.release(), 2));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  EXPECT_THAT(GetLeftEdges(page.get()), ElementsAre(30, 50, 10));
+  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1, 2));
+  {
+    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 50, 10));
+  }
+
+  // The topmost object to the bottom.
+  object.reset(FPDFPage_GetObject(page.get(), 2));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
+  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), object.release(), 0));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  EXPECT_THAT(GetContentStreams(page.get()), ElementsAre(0, 0, 1));
+  {
+    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 50));
+  }
+
+  // FPDFPage_InsertObject() puts the object on top as well.
+  object.reset(FPDFPage_GetObject(page.get(), 0));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
+  ASSERT_TRUE(FPDFPage_InsertObject(page.get(), object.release()));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  {
+    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 50, 10));
+  }
+}
+
+TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectBackStaysInItsStream) {
+  // Content stream 0: page objects 0-14.
+  // Content stream 1: page objects 15-17.
+  // Content stream 2: page object 18.
+  ASSERT_TRUE(OpenDocument("split_streams.pdf"));
+  ScopedPage page = LoadScopedPage(0);
+  ASSERT_TRUE(page);
+  const std::vector<int> streams = GetContentStreams(page.get());
+  ASSERT_EQ(19u, streams.size());
+
+  // The last object of a stream does not move on to the next stream, and an
+  // object that is alone in its stream goes back there as long as the stream is
+  // still around.
+  for (int index : {14, 15, 17, 18}) {
+    ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), index));
+    ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
+    ASSERT_TRUE(
+        FPDFPage_InsertObjectAtIndex(page.get(), object.release(), index));
+    EXPECT_EQ(streams, GetContentStreams(page.get())) << index;
+  }
+  for (int index : {14, 15, 17}) {
+    ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), index));
+    ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
+    ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+    ASSERT_TRUE(
+        FPDFPage_InsertObjectAtIndex(page.get(), object.release(), index));
+    ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+    EXPECT_EQ(streams, GetContentStreams(page.get())) << index;
+  }
 }
 
 TEST_F(FPDFEditEmbedderTest, InsertAndRemoveLargeFile) {

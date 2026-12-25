@@ -101,6 +101,7 @@ class CPDF_PageObjectHolder {
   CPDF_PageObject* GetPageObjectByIndex(size_t index) const;
   void AppendPageObject(std::unique_ptr<CPDF_PageObject> pPageObj);
 
+  // `page_obj` may have been removed from a page or a form before.
   bool InsertPageObjectAtIndex(size_t index,
                                std::unique_ptr<CPDF_PageObject> page_obj);
 
@@ -157,6 +158,11 @@ class CPDF_PageObjectHolder {
   CPDF_Transparency transparency_;
 
  private:
+  // Returns the content stream to put an object into that gets inserted at
+  // `index`. `stream` is the one it is in so far. Either may be
+  // `CPDF_PageObject::kNoContentStream`.
+  int32_t GetContentStreamForInsertion(size_t index, int32_t stream) const;
+
   bool background_alpha_needed_ = false;
   ParseState parse_state_ = ParseState::kNotParsed;
   RetainPtr<CPDF_Dictionary> const dict_;
