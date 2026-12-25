@@ -219,11 +219,18 @@ void CPDF_PageContentManager::ExecuteScheduledRemovals() {
   }
 
   // Create a mapping from the old to the new stream indexes, shifted due to the
-  // deletion of the |streams_to_remove_|.
+  // deletion of the |streams_to_remove_|. The CTMs are stored by stream index,
+  // so they have to shift as well. The removed streams do not change the CTM,
+  // or else they would not be empty.
   std::map<size_t, size_t> stream_index_mapping;
+  CPDF_PageObjectHolder::CTMMap all_ctms;
   for (size_t i = 0; i < streams_left.size(); ++i) {
     stream_index_mapping[streams_left[i]] = i;
+    all_ctms[pdfium::checked_cast<int32_t>(i)] =
+        page_obj_holder_->GetCTMAtEndOfStream(
+            pdfium::checked_cast<int32_t>(streams_left[i]));
   }
+  page_obj_holder_->SetAllCTMs(std::move(all_ctms));
 
   // Update the page objects' content stream indexes.
   for (const auto& obj : *page_obj_holder_) {

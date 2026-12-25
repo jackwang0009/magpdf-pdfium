@@ -21,12 +21,15 @@
 #include "core/fpdfapi/page/cpdf_pageobject.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
+#include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
+#include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_stream_acc.h"
 #include "core/fxcrt/check.h"
 #include "core/fxcrt/compiler_specific.h"
 #include "core/fxcrt/fx_codepage.h"
+#include "core/fxcrt/fx_string_wrappers.h"
 #include "core/fxcrt/fx_system.h"
 #include "core/fxcrt/span.h"
 #include "core/fxcrt/stl_util.h"
@@ -2595,6 +2598,60 @@ TEST_F(FPDFEditEmbedderTest, InsertRemovedObjectBackStaysInItsStream) {
         FPDFPage_InsertObjectAtIndex(page.get(), object.release(), index));
     ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
     EXPECT_EQ(streams, GetContentStreams(page.get())) << index;
+  }
+}
+
+TEST_F(FPDFEditEmbedderTest, RemoveStreamBeforeLeakyCTM) {
+  // Three content streams with a rectangle each. The second one leaves a scaled
+  // CTM behind for the third one.
+  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+  {
+    ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
+    ASSERT_TRUE(page);
+    CPDF_Document* cpdf_doc = CPDFDocumentFromFPDFDocument(doc.get());
+    auto contents = cpdf_doc->NewIndirect<CPDF_Array>();
+    for (const char* data :
+         {"10 10 10 10 re f\n", "2 0 0 2 0 0 cm 15 10 10 10 re f\n",
+          "25 10 10 10 re f\n"}) {
+      fxcrt::ostringstream buf;
+      buf << data;
+      contents->AppendNew<CPDF_Reference>(
+          cpdf_doc, cpdf_doc->NewIndirect<CPDF_Stream>(&buf)->GetObjNum());
+    }
+    CPDFPageFromFPDFPage(page.get())
+        ->GetMutableDict()
+        ->SetNewFor<CPDF_Reference>("Contents", cpdf_doc,
+                                    contents->GetObjNum());
+  }
+
+  ScopedFPDFPage page(FPDF_LoadPage(doc.get(), 0));
+  ASSERT_THAT(GetLeftEdges(page.get()), ElementsAre(10, 30, 50));
+  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1, 2));
+
+  // The streams move, and the CTMs at their beginnings and ends with them.
+  ScopedFPDFPageObject object(FPDFPage_GetObject(page.get(), 0));
+  ASSERT_TRUE(FPDFPage_RemoveObject(page.get(), object.get()));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  ASSERT_THAT(GetContentStreams(page.get()), ElementsAre(0, 1));
+  {
+    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 50));
+  }
+
+  // Edit an object in the last stream.
+  FPDFPageObj_Transform(FPDFPage_GetObject(page.get(), 1), 1, 0, 0, 1, 20, 0);
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  {
+    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(30, 70));
+  }
+
+  // Rewrite the stream with the leaky CTM.
+  ASSERT_TRUE(FPDFPage_InsertObjectAtIndex(page.get(), object.release(), 0));
+  ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+  {
+    ScopedFPDFPage reloaded(FPDF_LoadPage(doc.get(), 0));
+    EXPECT_THAT(GetLeftEdges(reloaded.get()), ElementsAre(10, 30, 70));
   }
 }
 

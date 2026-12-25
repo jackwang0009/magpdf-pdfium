@@ -143,6 +143,9 @@ class CPDF_PageObjectHolder {
   // `stream` must be non-negative.
   CFX_Matrix GetCTMAtEndOfStream(int32_t stream);
 
+  // For when the indexes of the content streams change.
+  void SetAllCTMs(CTMMap all_ctms);
+
   AllRemovedResourcesMap& all_removed_resources_map() {
     return all_removed_resources_map_;
   }
